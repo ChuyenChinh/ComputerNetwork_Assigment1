@@ -19,6 +19,28 @@ request settings (cookies, auth, proxies).
 """
 from .dictionary import CaseInsensitiveDict
 
+def is_complete(data):
+    end_header = data.find(b'\r\n\r\n')
+    if end_header == -1:
+        return False
+    else:
+        header = data[:end_header]
+        list_header = header.split(b'\r\n')
+        content_length = 0
+        for row in list_header:
+            row_after_lower = row.strip().lower()
+            name_header, _, value = row_after_lower.partition(b':')
+            if name_header == b'content-length':
+                try:
+                    content_length = int(value)
+                    if content_length < 0:
+                        return True
+                except ValueError:
+                    return True #ERROR 4xx
+        entity_body_crt_length = len(data) - len(header) - 4
+        return entity_body_crt_length >= content_length
+
+
 class Request():
     """The fully mutable "class" `Request <Request>` object,
     containing the exact bytes that will be sent to the server.
@@ -118,11 +140,10 @@ class Request():
         # and self.prepare_headers(self._raw_headers)
         #
 
-        # self._raw_headers = ... 
-        # self._raw_body =...
-        # self.headers = ...
+        self._raw_headers, self._raw_body = self.fetch_headers_body(request)
+        self.headers = self.prepare_headers(self._raw_headers)
+        self.body = self._raw_body
         
-        self.prepare_headers(self._raw_headers)
         print("[Request] Parsed headers: {}".format(self.headers))
 
         #
