@@ -27,7 +27,7 @@ import time
 import queue
 from collections import namedtuple
 import netifaces
-
+from functools import reduce
 # Import streaprout packet dispatcher functions
 from .streaprous_packet_dispatcher import (
     start_packet_dispatcher,
@@ -53,6 +53,10 @@ conn_struct = namedtuple('conn_struct', [
     'last_activity'
 ])
 
+#Receiver Buffer for Selective Repeat Implementation
+recv_buffer = namedtuple('recv_buffer',['ood_buffer','capacity'])
+# Key : value -> (client_ip,client_port) : recv_buffer
+buffers = {}
 
 # Global table to manage multiple connection
 # The mapping include {key: value} as { (client_ip, client_port): conn_struct }
@@ -554,6 +558,10 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                                 last_activity=time.time()
                             )
                             session = connections[client_key]
+                            buffers[client_key] = recv_buffer(
+                            ood_buffer={}, #seq : payload
+                            capacity=32
+                            )
 
                         # Clear handshake in progress flag
                         with handshake_lock:
@@ -596,6 +604,10 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                         last_activity=time.time()
                     )
                     session = connections[client_key]
+                    buffers[client_key] = recv_buffer(
+                        ood_buffer={}, #seq : payload
+                        capacity=32
+                    )
 
                 # Clear handshake in progress flag
                 with handshake_lock:
@@ -683,6 +695,7 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
                 if client_key not in connections:
                     continue
                 session = connections[client_key]
+                buffer = buffers[client_key]
 
             # Handle FIN (connection close)
             if fin_flag:
@@ -696,6 +709,7 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
                 with connections_lock:
                     if client_key in connections:
                         del connections[client_key]
+                        del buffers[client_key]
                 # Clean up packet queue
                 remove_packet_queue(client_key)
                 return b""
@@ -706,6 +720,7 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
                 with connections_lock:
                     if client_key in connections:
                         del connections[client_key]
+                        del buffers[client_key]
                 # Clean up packet queue
                 remove_packet_queue(client_key)
                 return b""
@@ -727,6 +742,26 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
                 if len(app_payload) > 0:
                     print(f"[Streap_raw] Received {len(app_payload)} bytes of data from {client_ip}:{client_port}")
                     print(f"[Streap_raw] Received payload: {app_payload[:100]}...")
+                    if session.client_seq != pkt_seq:
+                        if pkt_seq > session.client_seq:
+                            buffer_stored = reduce(lambda acc,x: acc + len(x),buffer.ood_buffer.values(),0)
+                            if (buffer.ood_buffer.get(pkt_seq,0) == 0) and (buffer.capacity - buffer_stored >= len(app_payload)):
+                                buffers[client_key].ood_buffer[pkt_seq] = app_payload
+                        ack_packet = build_tcp_packet(session.server_ip,client_ip,listen_port,client_port,seq=session.server_seq,ack_seq=session.client_seq,ack=1)
+                        ip_header = build_ip_header(session.server_ip, client_ip, socket.IPPROTO_TCP, len(ack_packet))
+                        s.sendto(ip_header + ack_packet, (client_ip, 0))
+                        continue
+                    
+                    concat_payload = app_payload
+                    current_pkt = pkt_seq
+                    current_payload = app_payload
+                    while buffer.ood_buffer.get(current_pkt + len(current_payload),0) != 0:
+                        current_pkt += len(current_payload)
+                        current_payload = buffer.ood_buffer[current_pkt]
+                        concat_payload += current_payload
+                        del buffers[client_key].ood_buffer[current_pkt]
+                    app_payload = concat_payload
+                        
                     
                     # Send ACK for received data IMMEDIATELY (fast path)
                     next_ack = pkt_seq + len(app_payload)
