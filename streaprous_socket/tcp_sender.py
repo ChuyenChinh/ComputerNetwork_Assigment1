@@ -17,7 +17,7 @@ class RttEstimator:
             self.dev_rtt = sample_rtt / 2
         else:
             self.dev_rtt = ((1 - BETA) * self.dev_rtt
-                            + BETA * abs(sample_rtt - self.estimated_rtt))
+                            + BETA * abs(sample_rtt - self.estimated_rtt)) # recaculaate the gap 
             self.estimated_rtt = ((1 - ALPHA) * self.estimated_rtt
                                   + ALPHA * sample_rtt)
         self._recompute()
