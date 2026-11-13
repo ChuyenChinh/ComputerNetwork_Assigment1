@@ -54,7 +54,7 @@ conn_struct = namedtuple('conn_struct', [
 ])
 
 #Receiver Buffer for Selective Repeat Implementation
-recv_buffer = namedtuple('recv_buffer',['ood_buffer','capacity'])
+recv_buffer = namedtuple('recv_buffer',['ood_buffer','capacity','ready_buffer','condition','recv_closed'])
 # Key : value -> (client_ip,client_port) : recv_buffer
 buffers = {}
 
@@ -145,7 +145,7 @@ def checksum(msg):
     return ~s & 0xffff
 
 
-def build_tcp_packet(src_ip, dest_ip, src_port, dst_port, seq, ack_seq, syn=0, ack=0, fin=0):
+def build_tcp_packet(src_ip, dest_ip, src_port, dst_port, seq, ack_seq, syn=0, ack=0, fin=0, window=5840):
     """Stitches a structurally flawless 20-byte TCP header.
 
     Args:
@@ -161,7 +161,6 @@ def build_tcp_packet(src_ip, dest_ip, src_port, dst_port, seq, ack_seq, syn=0, a
     """
     flags = (ack << 4) + (syn << 1) + fin
     offset_res = (5 << 4) + 0  # 20 bytes data offset (5 * 4)
-    window = 5840
     urg_ptr = 0
     draft_checksum = 0
 
@@ -231,7 +230,7 @@ def build_ip_header(src_ip, dest_ip, protocol, payload_len):
     return ip_header
 
 
-def send_tcp_data_segment(s, src_ip, dest_ip, src_port, dst_port, seq, ack_seq, payload):
+def send_tcp_data_segment(s, src_ip, dest_ip, src_port, dst_port, seq, ack_seq, payload, window=5840):
     """Assembles and transmits a single TCP segment containing data payload.
 
     Args:
@@ -252,7 +251,6 @@ def send_tcp_data_segment(s, src_ip, dest_ip, src_port, dst_port, seq, ack_seq, 
     #       need to modify in full schema
     flags = 0x18
     offset_res = (5 << 4) + 0
-    window = 5840
     urg_ptr = 0
     draft_checksum = 0
     
@@ -560,7 +558,10 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                             session = connections[client_key]
                             buffers[client_key] = recv_buffer(
                             ood_buffer={}, #seq : payload
-                            capacity=32
+                            capacity=32,
+                            ready_buffer=bytearray(),
+                            condition=threading.Condition(connections_lock), 
+                            recv_closed=False
                             )
 
                         # Clear handshake in progress flag
@@ -606,7 +607,10 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                     session = connections[client_key]
                     buffers[client_key] = recv_buffer(
                         ood_buffer={}, #seq : payload
-                        capacity=32
+                        capacity=32,
+                        ready_buffer=bytearray(),
+                        condition=threading.Condition(connections_lock), 
+                        recv_closed=False
                     )
 
                 # Clear handshake in progress flag
@@ -628,9 +632,7 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
 
 def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
     """
-    Receive data on an established connection using raw sockets.
-    This function handles incoming packets for a specific connection by reading
-    from the packet dispatcher's per-connection queue.
+    Just read data from ready buffer 
     
     Args:
         s: raw socket
@@ -645,6 +647,39 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
     listen_ip = conn_info.server_ip
     listen_port = conn_info.server_port
     
+    with connections_lock:
+        condition = buffers[client_key].condition
+
+    with condition:
+        while True:
+            buffer = buffers[client_key]
+            if len(buffer.ready_buffer) == 0 and buffer.recv_closed == False:
+                condition.wait()
+                continue
+            elif len(buffer.ready_buffer) == 0 and buffer.recv_closed == True:
+                return b""
+            app_payload = bytes(buffer.ready_buffer)
+            buffer.ready_buffer.clear()
+            return app_payload
+        
+
+
+def recv_worker(s: socket.socket, conn_info: conn_struct):
+    """
+    Receive Packet, Checksum, Concat Payload, Send ACK
+    
+    Args:
+        s: raw socket
+        conn_info: conn_struct tuple for the connection
+    This function write data to ready buffer for run_conn_recv to get data 
+    """
+
+    client_ip = conn_info.client_ip
+    client_port = conn_info.client_port
+    client_key = (client_ip, client_port)
+    listen_ip = conn_info.server_ip
+    listen_port = conn_info.server_port
+    
     # Get the packet queue for this connection from the dispatcher
     packet_queue = get_packet_queue(client_key)
     
@@ -653,6 +688,8 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
     try:
         while True:
             # Get packet from the dispatcher queue instead of reading directly from socket
+            if client_key not in connections:
+                return
             try:
                 packet, addr = packet_queue.get(timeout=1.0)
             except queue.Empty:
@@ -675,6 +712,14 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
                 tcph[5],
             )
 
+            #Checksum
+            iph = struct.unpack('!BBHHHBBH4s4s',packet[:ihl])
+            src_ip , dest_ip = (iph[-2],iph[-1])
+            pseudo_header = struct.pack('!4s4sBBH',src_ip,dest_ip,0,socket.IPPROTO_TCP,len(tcp_packet))
+            val = checksum(pseudo_header + tcp_packet)
+            if val != 0:
+                continue
+            
             # Bypass non-listen port
             if dest_port != listen_port:
                 continue
@@ -693,7 +738,7 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
 
             with connections_lock:
                 if client_key not in connections:
-                    continue
+                    return
                 session = connections[client_key]
                 buffer = buffers[client_key]
 
@@ -706,24 +751,29 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
                 ip_header = build_ip_header(listen_ip, client_ip, socket.IPPROTO_TCP, len(ack_packet))
                 s.sendto(ip_header + ack_packet, (client_ip, 0))
                 
-                with connections_lock:
-                    if client_key in connections:
-                        del connections[client_key]
-                        del buffers[client_key]
-                # Clean up packet queue
-                remove_packet_queue(client_key)
-                return b""
+                condition = buffer.condition
+                with condition:
+                    session = connections[client_key]
+                    connections[client_key] = session._replace(client_seq=pkt_seq + 1,last_activity=time.time())
+                    buffer = buffers[client_key]
+                    buffers[client_key] = buffer._replace(recv_closed=True)
+                    condition.notify_all()
+                    
+                continue
 
             # Handle RST (connection reset)
             if rst_flag:
                 print(f"[Streap_raw] Received RST from {client_ip}:{client_port}")
-                with connections_lock:
-                    if client_key in connections:
-                        del connections[client_key]
-                        del buffers[client_key]
+                with buffer.condition:
+                    buffer = buffers[client_key]
+                    buffer.ready_buffer.clear()
+                    buffer.ood_buffer.clear()
+                    buffers[client_key] = buffer._replace(recv_closed=True)
+                    del connections[client_key]
+                    buffer.condition.notify_all()
                 # Clean up packet queue
                 remove_packet_queue(client_key)
-                return b""
+                return
 
             # Update last activity
             with connections_lock:
@@ -742,16 +792,27 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
                 if len(app_payload) > 0:
                     print(f"[Streap_raw] Received {len(app_payload)} bytes of data from {client_ip}:{client_port}")
                     print(f"[Streap_raw] Received payload: {app_payload[:100]}...")
+                    with connections_lock:
+                        session = connections[client_key]
+                        buffer = buffers[client_key]
+                        rwnd = buffer.capacity - len(buffer.ready_buffer)
+                        right_edge = session.client_seq + rwnd
+                        
+                    if (pkt_seq + len(app_payload) > right_edge):
+                        ack_packet = build_tcp_packet(session.server_ip,client_ip,listen_port,client_port,seq=session.server_seq,ack_seq=session.client_seq,ack=1,window=rwnd)
+                        ip_header = build_ip_header(session.server_ip, client_ip, socket.IPPROTO_TCP, len(ack_packet))
+                        s.sendto(ip_header + ack_packet, (client_ip, 0))
+                        continue
                     if session.client_seq != pkt_seq:
                         if pkt_seq > session.client_seq:
-                            buffer_stored = reduce(lambda acc,x: acc + len(x),buffer.ood_buffer.values(),0)
-                            if (buffer.ood_buffer.get(pkt_seq,0) == 0) and (buffer.capacity - buffer_stored >= len(app_payload)):
+                            if pkt_seq not in buffer.ood_buffer:
                                 buffers[client_key].ood_buffer[pkt_seq] = app_payload
-                        ack_packet = build_tcp_packet(session.server_ip,client_ip,listen_port,client_port,seq=session.server_seq,ack_seq=session.client_seq,ack=1)
+                        ack_packet = build_tcp_packet(session.server_ip,client_ip,listen_port,client_port,seq=session.server_seq,ack_seq=session.client_seq,ack=1,window=rwnd)
                         ip_header = build_ip_header(session.server_ip, client_ip, socket.IPPROTO_TCP, len(ack_packet))
                         s.sendto(ip_header + ack_packet, (client_ip, 0))
                         continue
                     
+                         
                     concat_payload = app_payload
                     current_pkt = pkt_seq
                     current_payload = app_payload
@@ -763,26 +824,27 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
                     app_payload = concat_payload
                         
                     
-                    # Send ACK for received data IMMEDIATELY (fast path)
                     next_ack = pkt_seq + len(app_payload)
                     
-                    ack_packet = build_tcp_packet(session.server_ip, client_ip, listen_port, client_port,
-                                                  seq=session.server_seq, ack_seq=next_ack, ack=1)
-                    ip_header = build_ip_header(session.server_ip, client_ip, socket.IPPROTO_TCP, len(ack_packet))
-                    s.sendto(ip_header + ack_packet, (client_ip, 0))
-                    print(f"[Streap_raw] Sent ACK for data (Ack={next_ack})")
-                    
                     # Update sequence numbers AFTER ACK sent
-                    with connections_lock:
+                    with buffer.condition:
                         if client_key in connections:
+                            session = connections[client_key]
                             connections[client_key] = session._replace(
                                 server_seq=session.server_seq,
                                 client_seq=next_ack,
                                 last_activity=time.time()
                             )
-                        
-                    # Return the received payload
-                    return app_payload
+                            buffer.ready_buffer.extend(app_payload)
+                            rwnd = buffer.capacity - len(buffer.ready_buffer)
+                            buffer.condition.notify_all()
+                    
+                    ack_packet = build_tcp_packet(session.server_ip, client_ip, listen_port, client_port,
+                                seq=session.server_seq, ack_seq=next_ack, ack=1,window=rwnd)
+                    ip_header = build_ip_header(session.server_ip, client_ip, socket.IPPROTO_TCP, len(ack_packet))
+                    s.sendto(ip_header + ack_packet, (client_ip, 0))
+                    print(f"[Streap_raw] Sent ACK for data (Ack={next_ack})")
+                    continue
 
             # Handle pure ACK (no data)
             elif ack_flag and not syn_flag and not psh_flag and not has_data:
@@ -796,11 +858,24 @@ def run_conn_recv(s: socket.socket, conn_info: conn_struct) -> bytes:
 
     except KeyboardInterrupt:
         print("\n[Streap_raw] Receive loop interrupted.")
-        return b""
+        #release lock
+        buffer = buffers[client_key]
+        with buffer.condition:
+            buffers[client_key] = buffer._replace(recv_closed=True)
+            buffer.ood_buffer.clear()
+            buffer.ready_buffer.clear()
+            buffer.condition.notify_all()
+        return
     except Exception as e:
         print(f"[Streap_raw] Error in run_conn_recv: {e}")
-        return b""
-
+        #release lock
+        buffer = buffers[client_key]
+        with buffer.condition:
+            buffers[client_key] = buffer._replace(recv_closed=True)
+            buffer.ood_buffer.clear()
+            buffer.ready_buffer.clear()
+            buffer.condition.notify_all()
+        return
 
 def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> int:
     """
