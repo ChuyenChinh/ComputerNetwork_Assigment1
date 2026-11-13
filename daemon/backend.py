@@ -39,7 +39,7 @@ Usage Example:
 >>> create_backend("127.0.0.1", 9000, routes={})
 
 """
-
+from streaprous_socket.streaprous_raw_connection import recv_worker
 import socket
 import threading
 import argparse
@@ -219,7 +219,12 @@ def run_backend(ip, port, routes, interface=None):
                 continue
                 
             print("[Backend] Accepted connection from {}:{}".format(conn_info.client_ip, conn_info.client_port))
-            
+            # Start thread receive packet
+            recv_thread = threading.Thread(
+                target=recv_worker,
+                args=(server,conn_info),
+                daemon=True
+            )
             # Handle client in a separate thread
             client_thread = threading.Thread(
                 target=handle_client_raw,
@@ -227,6 +232,7 @@ def run_backend(ip, port, routes, interface=None):
                 daemon=True
             )
             client_thread.start()
+            recv_thread.start()
 
     except socket.error as e:
       print("Socket error: {}".format(e))
