@@ -20,7 +20,7 @@ raw URL paths and RESTful route definitions, and integrates with
 Request and Response objects to handle client-server communication.
 """
 
-from .request import Request
+from .request import Request, is_complete
 from .response import Response
 from .dictionary import CaseInsensitiveDict
 
@@ -34,6 +34,12 @@ from streaprous_socket.streaprous_raw_connection import (
     run_conn_send,
     close_connection
 )
+
+# Upper bound for one buffered request, so a client cannot exhaust memory.
+MAX_REQUEST_BYTES = 1_000_000
+
+BAD_REQUEST = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+TOO_LARGE = b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 
 class HttpAdapter:
     """
@@ -164,42 +170,44 @@ class HttpAdapter:
 
         print("[HttpAdapter] Invoke handle_client_raw for {}:{}".format(conn_info.client_ip, conn_info.client_port))
 
-        # Receive data using streaprous raw connection
-        data = run_conn_recv(raw_socket, conn_info)
-        
-        if not data:
-            print("[HttpAdapter] No data received or connection closed")
-            return
+        try:
+            # 1. Gather chunks: TCP is a byte stream, one segment != one request.
+            data = b""
+            while not is_complete(data):
+                chunk = run_conn_recv(raw_socket, conn_info)
+                if not chunk:
+                    print("[HttpAdapter] Connection closed before a full request arrived")
+                    return
+                data += chunk
+                if len(data) > MAX_REQUEST_BYTES:
+                    run_conn_send(raw_socket, conn_info, TOO_LARGE)
+                    return
 
-        # Prepare request
-        msg = data.decode("utf-8")
-        req.prepare(msg, routes)
-        
-        # Handle request hook
-        if req.hook:
-            #
-            # TODO: handle for App hook here
-            #
-            response = ""
-        else:
-            # Build response - returns bytes
-            response = resp.build_response(req)
-        
-        # Send response using streaprous raw connection
-        response = response if isinstance(response, bytes) else response.encode("utf-8")
-        print(f"[HttpAdapter] HTTP Response ({len(response)} bytes): {response[:200]}")
-        #
-        # TODO run_conn_send packet
-        # run_conn_send(..)
-        
-        # Wait longer to ensure response is transmitted, client processes it, and sends ACK
-        import time
-        time.sleep(5.0)
-        
-        # Close connection with FIN packet
-        #
-        # TODO run_conn_send packet
-        # close_connection(...)
+            # 2. Parse only once the request is complete (safe to decode now).
+            try:
+                req.prepare(data.decode("utf-8", errors="replace"), routes)
+            except ValueError:
+                req.method = None
+            if req.method is None:
+                run_conn_send(raw_socket, conn_info, BAD_REQUEST)
+                return
+
+            # 3. Build and send the response (Content-Length is set by Response).
+            if req.hook:
+                #
+                # TODO: handle for App hook here
+                #
+                response = b""
+            else:
+                response = resp.build_response(req)
+            response = response if isinstance(response, bytes) else response.encode("utf-8")
+            print(f"[HttpAdapter] HTTP Response ({len(response)} bytes): {response[:200]}")
+            # shortcut: run_conn_send does not yet wait for ACKs; once Người 1's
+            # reliable sender lands it must return only after all bytes are ACKed.
+            run_conn_send(raw_socket, conn_info, response)
+        finally:
+            # 4. Always close with FIN, even after an error.
+            close_connection(raw_socket, conn_info)
 
     async def handle_client_coroutine(self, reader, writer):
         """
