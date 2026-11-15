@@ -608,7 +608,7 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                             session = connections[client_key]
                             buffers[client_key] = recv_buffer(
                             ood_buffer={}, #seq : payload
-                            capacity=32,
+                            capacity=50000,
                             ready_buffer=bytearray(),
                             condition=threading.Condition(connections_lock), 
                             recv_closed=False
@@ -658,7 +658,7 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                     session = connections[client_key]
                     buffers[client_key] = recv_buffer(
                         ood_buffer={}, #seq : payload
-                        capacity=32,
+                        capacity=50000,
                         ready_buffer=bytearray(),
                         condition=threading.Condition(connections_lock), 
                         recv_closed=False
@@ -983,7 +983,7 @@ def recv_worker(s: socket.socket, conn_info: conn_struct):
                     
                     next_ack = pkt_seq + len(app_payload)
                     
-                    # Update sequence numbers AFTER ACK sent
+                    #Update rwnd before sending ack
                     with buffer.condition:
                         if client_key in connections:
                             session = connections[client_key]
