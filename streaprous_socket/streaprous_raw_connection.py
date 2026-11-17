@@ -28,6 +28,8 @@ import queue
 from collections import namedtuple
 import netifaces
 
+from .congestion_control import CongestionControl
+
 # Import streaprout packet dispatcher functions
 from .streaprous_packet_dispatcher import (
     start_packet_dispatcher,
@@ -51,6 +53,16 @@ buffer_struct = namedtuple('buffer_struct', [
 # Global table to manage multiple buffer
 # The mapping include {key: value} as { (client_ip, client_port): buffer_structure }
 buffers = {}
+
+#Sender Receive Window with Congestion Control
+sender_struct = namedtuple('sender', [
+    'cc',
+    'send_base',
+    'rwnd_of_client',
+    'Condition'
+])
+
+senders = {}
 
 # Connection structure 
 # This structure holds connection and its state information
@@ -77,6 +89,8 @@ connections_lock = threading.Lock()
 # including client_ip client_port
 handshake_lock = threading.Lock()
 handshake_in_progress = {}
+#MSS
+MSS = 1460
 
 
 # Default raw port listener
@@ -429,12 +443,13 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
 
             # Unpack the received TCP header
             tcph = struct.unpack('!HHLLBBHHH', tcp_packet[:20])
-            src_port, dest_port, pkt_seq, pkt_ack, flags = (
+            src_port, dest_port, pkt_seq, pkt_ack, flags, rcv_window = (
                 tcph[0],
                 tcph[1],
                 tcph[2],
                 tcph[3],
                 tcph[5],
+                tcph[6]
             )
 
             # Bypass non-listen port
@@ -533,12 +548,13 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
 
                     # Unpack the received TCP header
                     tcph = struct.unpack('!HHLLBBHHH', tcp_packet[:20])
-                    src_port, dest_port, pkt_seq, pkt_ack, flags = (
+                    src_port, dest_port, pkt_seq, pkt_ack, flags, rcv_window = (
                         tcph[0],
                         tcph[1],
                         tcph[2],
                         tcph[3],
                         tcph[5],
+                        tcph[6]
                     )
 
                     syn_flag = (flags & 0x02) >> 1
@@ -575,8 +591,13 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                                 Condition=threading.Condition(),
                                 FIN=False
                             )
-                            
                             thread_for_receiving = threading.Thread(target=recv_worker, args=(s, connections[client_key]), name=f"recv-{client_ip}:{client_port}", daemon=True)
+                            senders[client_key] = sender_struct(
+                                cc = CongestionControl(mss=MSS),
+                                send_base = session.server_seq,
+                                rwnd_of_client = rcv_window,
+                                Condition=threading.Condition(),
+                            )
                             thread_for_receiving.start()
 
                         # Clear handshake in progress flag
@@ -629,6 +650,12 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                         FIN=False
                     )
                     thread_for_receiving = threading.Thread(target=recv_worker, args=(s, connections[client_key]), name=f"recv-{client_ip}:{client_port}", daemon=True)
+                    senders[client_key] = sender_struct(
+                            cc = CongestionControl(mss=MSS),
+                            send_base = session.server_seq,
+                            rwnd_of_client = rcv_window,
+                            Condition=threading.Condition()
+                    )
                     thread_for_receiving.start()
                 # Clear handshake in progress flag
                 with handshake_lock:
@@ -884,24 +911,51 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
             return -1
         session = connections[client_key]
     
-    try:
-        bytes_sent = send_tcp_data_segment(
-            s, listen_ip, client_ip, listen_port, client_port,
-            seq=session.server_seq, ack_seq=session.client_seq, payload=payload
-        )
+#    try:
+#        bytes_sent = send_tcp_data_segment(
+#            s, listen_ip, client_ip, listen_port, client_port,
+#            seq=session.server_seq, ack_seq=session.client_seq, payload=payload
+#       )
         
-        print(f"[Streap_raw] run_conn_send Sent {bytes_sent} bytes to {client_ip}:{client_port}")
+#        print(f"[Streap_raw] run_conn_send Sent {bytes_sent} bytes to {client_ip}:{client_port}")
         
         # Update sequence numbers
-        with connections_lock:
-            if client_key in connections:
-                connections[client_key] = session._replace(
-                    server_seq=session.server_seq + bytes_sent,
-                    last_activity=time.time()
+#        with connections_lock:
+#            if client_key in connections:
+#                connections[client_key] = session._replace(
+#                    server_seq=session.server_seq + bytes_sent,
+#                    last_activity=time.time()
+#                )
+        
+#        return bytes_sent
+    try:
+        start_seq=session.server_seq
+        end_seq=session.server_seq+len(payload)
+        i=0
+        while start_seq+i<end_seq:
+            with senders[client_key].Condition:
+                #cwnd=senders[client_key].cc.cwnd
+                #rwnd=senders[client_key].rwnd_of_client
+                #window=min(cwnd, rwnd)
+                #send_base=rwnd=senders[client_key].send_base
+                #next_seq=min(start_seq + i+ MSS, end_seq)
+                while min(start_seq + i + MSS, end_seq) - senders[client_key].send_base > min(senders[client_key].cc.cwnd, senders[client_key].rwnd_of_client):
+                    senders[client_key].Condition.wait()
+                
+            chunk=payload[i:min(i + MSS, len(payload))]
+            send_tcp_data_segment(
+                s, listen_ip, client_ip, listen_port, client_port,
+                seq=connections[client_key].server_seq, ack_seq=connections[client_key].client_seq, payload=chunk
                 )
-        
-        return bytes_sent
-        
+            i+=MSS
+            i=min(i, len(payload))
+            with connections_lock:
+                if client_key in connections:
+                    connections[client_key] = connections[client_key]._replace(
+                    server_seq=connections[client_key].server_seq + len(chunk),
+                    last_activity=time.time()
+                    )
+        return len(payload)
     except Exception as e:
         print(f"[Streap_raw] run_conn_send Error in run_conn_send: {e}")
         return -1
