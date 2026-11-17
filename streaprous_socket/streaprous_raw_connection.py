@@ -47,6 +47,7 @@ from .streaprous_packet_dispatcher import (
     _packet_dispatcher_lock,
     _SYN_KEY,
 )
+from .congestion_control import CongestionControl
 
 
 # Connection structure 
@@ -68,13 +69,20 @@ class SenderState:
         self.snd_nxt = isn
         self.send_buf = bytearray()
         self.peer_rwnd = peer_rwnd
-        self.cwnd = 1 << 30          # tạm "vô hạn" cho tới khi Người 3 cắm vào
-        self.dup_acks = 0
+        self.cc = CongestionControl(mss=MSS)
         self.timer = None
         self.rto = INIT_RTO
         self.srtt = None
         self.rttvar = None
         self.rtt_probe = None
+        self.ack_q = queue.Queue()
+
+
+
+    @property
+    def cwnd(self):
+        return self.cc.cwnd
+
     def update(self, sample_rtt):
         if self.srtt is None:
             self.srtt = sample_rtt
@@ -605,6 +613,7 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                                 expected_final_ack=session.expected_final_ack,
                                 last_activity=time.time()
                             )
+                            # establish the connections
                             session = connections[client_key]
                             buffers[client_key] = recv_buffer(
                             ood_buffer={}, #seq : payload
@@ -613,6 +622,7 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                             condition=threading.Condition(connections_lock), 
                             recv_closed=False
                             )
+                            #  get the object of client 
                             senders[client_key] = SenderState(isn=pkt_ack, peer_rwnd=tcph[6])
 
                         # Clear handshake in progress flag
@@ -721,18 +731,23 @@ def parse_segment(packet):
      
 
 
+def _log_cc(st, event):
+    print(f"[Streap_raw] cc {event:<9} state={st.cc.state} cwnd={st.cc.cwnd} "
+          f"ssthresh={st.cc.ssthresh} in_flight={st.snd_nxt - st.snd_una}")
+
+
 def _current_ack(client_key):
     with connections_lock:
         session = connections.get(client_key)
     return session.client_seq if session else None
 
 
-def _next_segment(packet_queue, timeout=0.05):
+def _next_segment(ack_q, timeout=0.05): # get the 4 parameters about the pcket
     try:
-        packet, _ = packet_queue.get(timeout=timeout)
+         return ack_q.get(timeout=timeout)
     except queue.Empty:
         return None
-    return parse_segment(packet)
+   
 
 
 def _handle_ack(s, conn_info, st, ack, window, has_data, now, ack_seq):
@@ -740,21 +755,23 @@ def _handle_ack(s, conn_info, st, ack, window, has_data, now, ack_seq):
         del st.send_buf[:ack - st.snd_una]
         st.snd_una = ack
         st.peer_rwnd = window
-        st.dup_acks = 0
+        st.cc.on_new_ack()
         if st.rtt_probe is not None and ack >= st.rtt_probe[0]:
             st.update(now - st.rtt_probe[1])
             st.rtt_probe = None
         st.timer = now + st.rto if st.snd_nxt > st.snd_una else None
+        _log_cc(st, "new_ack")
         return "new"
 
     if (ack == st.snd_una and not has_data and st.snd_nxt > st.snd_una
             and window == st.peer_rwnd):
-        st.dup_acks += 1
-        if st.dup_acks == DUPACK_THRESHOLD:
+        if st.cc.on_dup_ack():
             _retransmit(s, conn_info, st, ack_seq)
             st.rtt_probe = None
             print(f"[Streap_raw] run_conn_send Fast retransmit seq={st.snd_una}")
+            _log_cc(st, "3dup_ack")
             return "fast_retx"
+        _log_cc(st, "dup_ack")
         return "dup"
 
     if ack == st.snd_una:
@@ -771,9 +788,10 @@ def _check_timeout(s, conn_info, st, ack_seq, now):
     _retransmit(s, conn_info, st, ack_seq)
     st.double_timeout()
     st.rtt_probe = None
-    st.dup_acks = 0
+    st.cc.on_timeout()
     st.timer = now + st.rto
     print(f"[Streap_raw] run_conn_send Timeout, retransmit seq={st.snd_una}, rto={st.rto:.2f}")
+    _log_cc(st, "timeout")
     return True
 
 
@@ -840,6 +858,7 @@ def recv_worker(s: socket.socket, conn_info: conn_struct):
     # Get the packet queue for this connection from the dispatcher
     packet_queue = get_packet_queue(client_key)
     
+    
     print(f"[Streap_raw] run_conn_recv: Starting receive loop for {client_ip}:{client_port} (waiting for data...)")
     
     try:
@@ -898,6 +917,13 @@ def recv_worker(s: socket.socket, conn_info: conn_struct):
                     return
                 session = connections[client_key]
                 buffer = buffers[client_key]
+            # check the client package have data or just a sign to close connection or modify connection
+            has_data = len(tcp_packet) > ((tcp_packet[12] >> 4) & 0x0F) * 4 # check data
+            st = senders.get(client_key)
+            # get sender from the client
+            if ack_flag and st is not None:
+                 st.ack_q.put((pkt_ack, tcph[6], flags, has_data))
+
 
             # Handle FIN (connection close)
             if fin_flag:
@@ -918,7 +944,7 @@ def recv_worker(s: socket.socket, conn_info: conn_struct):
                     
                 continue
 
-            # Handle RST (connection reset)
+            # Handle RST (connection reset) RST menng reset flag 
             if rst_flag:
                 print(f"[Streap_raw] Received RST from {client_ip}:{client_port}")
                 with buffer.condition:
@@ -939,7 +965,7 @@ def recv_worker(s: socket.socket, conn_info: conn_struct):
 
             # Handle data payload (PSH + ACK) or (ACK with data) - Fast path ACK
             # Some clients may not set PSH flag for small requests
-            has_data = len(tcp_packet) > ((tcp_packet[12] >> 4) & 0x0F) * 4
+            
             
             if (psh_flag and ack_flag) or (ack_flag and has_data and not syn_flag and not fin_flag and not rst_flag):
                 # Dynamically look up header length to bypass any incoming TCP Options
@@ -988,8 +1014,8 @@ def recv_worker(s: socket.socket, conn_info: conn_struct):
                         if client_key in connections:
                             session = connections[client_key]
                             connections[client_key] = session._replace(
-                                server_seq=session.server_seq,
-                                client_seq=next_ack,
+                                
+                                
                                 last_activity=time.time()
                             )
                             buffer.ready_buffer.extend(app_payload)
@@ -1009,7 +1035,8 @@ def recv_worker(s: socket.socket, conn_info: conn_struct):
                 with connections_lock:
                     if client_key in connections:
                         connections[client_key] = session._replace(
-                            server_seq=pkt_ack,
+                            client_seq=next_ack,
+                           
                             last_activity=time.time()
                         )
 
@@ -1056,15 +1083,17 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
         return -1
 
     st = senders[client_key]
-    packet_queue = get_packet_queue(client_key)
+   
     st.send_buf += payload
     retries = 0
 
     try:
         _fill_window(s, conn_info, st, ack_seq, time.time())
+        
+
 
         while st.send_buf:
-            seg = _next_segment(packet_queue)
+            seg = _next_segment(st.ack_q)
             now = time.time()
             ack_seq = _current_ack(client_key)
             if ack_seq is None:
