@@ -117,13 +117,13 @@ class Request():
         # with self.fetch_headers_body(request)
         # and self.prepare_headers(self._raw_headers)
         #
+        self._raw_headers, self._raw_body = self.fetch_headers_body(request)
+        self.headers = self.prepare_headers(self._raw_headers)
+        print("[Request] Parsed headers: {}".format(self.headers))
 
         # self._raw_headers = ... 
         # self._raw_body =...
         # self.headers = ...
-        
-        self.prepare_headers(self._raw_headers)
-        print("[Request] Parsed headers: {}".format(self.headers))
 
         #
         # @bksysnet Preapring the webapp hook with StreapRous instance

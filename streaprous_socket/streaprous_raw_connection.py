@@ -745,6 +745,15 @@ def recv_worker(s: socket.socket, conn_info: conn_struct) -> None: #Tung la run_
                 if client_key not in connections:
                     return
                 session = connections[client_key]
+                
+            if ack_flag:
+                with connections_lock:
+                    crt_server_seq=connections[client_key].server_seq
+                with senders[client_key].Condition:
+                    if senders[client_key].send_base < pkt_ack and pkt_ack <= crt_server_seq:
+                        senders[client_key]=senders[client_key]._replace(send_base=pkt_ack, rwnd_of_client=tcph[6])
+                        senders[client_key].cc.on_new_ack()
+                        senders[client_key].Condition.notify_all()
 
             # Handle FIN (connection close)
             if fin_flag:
@@ -774,12 +783,12 @@ def recv_worker(s: socket.socket, conn_info: conn_struct) -> None: #Tung la run_
             # Update last activity
             with connections_lock:
                 if client_key in connections:
-                    connections[client_key] = session._replace(last_activity=time.time())
+                    connections[client_key] = connections[client_key]._replace(last_activity=time.time())
 
             # Handle data payload (PSH + ACK) or (ACK with data) - Fast path ACK
             # Some clients may not set PSH flag for small requests
             has_data = len(tcp_packet) > ((tcp_packet[12] >> 4) & 0x0F) * 4
-            
+                        
             if (psh_flag and ack_flag) or (ack_flag and has_data and not syn_flag and not fin_flag and not rst_flag):
                 # Dynamically look up header length to bypass any incoming TCP Options
                 tcp_header_len = ((tcp_packet[12] >> 4) & 0x0F) * 4
@@ -847,8 +856,8 @@ def recv_worker(s: socket.socket, conn_info: conn_struct) -> None: #Tung la run_
                 print(f"[Streap_raw] Received ACK from {client_ip}:{client_port} (Ack={pkt_ack})")
                 with connections_lock:
                     if client_key in connections:
-                        connections[client_key] = session._replace(
-                            server_seq=pkt_ack,
+                        connections[client_key] = connections[client_key]._replace(
+                            #server_seq=pkt_ack,
                             last_activity=time.time()
                         )
 
@@ -932,29 +941,34 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
         start_seq=session.server_seq
         end_seq=session.server_seq+len(payload)
         i=0
-        while start_seq+i<end_seq:
-            with senders[client_key].Condition:
-                #cwnd=senders[client_key].cc.cwnd
-                #rwnd=senders[client_key].rwnd_of_client
-                #window=min(cwnd, rwnd)
-                #send_base=rwnd=senders[client_key].send_base
-                #next_seq=min(start_seq + i+ MSS, end_seq)
-                while min(start_seq + i + MSS, end_seq) - senders[client_key].send_base > min(senders[client_key].cc.cwnd, senders[client_key].rwnd_of_client):
-                    senders[client_key].Condition.wait()
-                
-            chunk=payload[i:min(i + MSS, len(payload))]
-            send_tcp_data_segment(
-                s, listen_ip, client_ip, listen_port, client_port,
-                seq=connections[client_key].server_seq, ack_seq=connections[client_key].client_seq, payload=chunk
-                )
-            i+=MSS
-            i=min(i, len(payload))
-            with connections_lock:
-                if client_key in connections:
-                    connections[client_key] = connections[client_key]._replace(
-                    server_seq=connections[client_key].server_seq + len(chunk),
-                    last_activity=time.time()
+        while senders[client_key].send_base<end_seq:
+            if start_seq+i<end_seq:
+                with senders[client_key].Condition:
+                    #cwnd=senders[client_key].cc.cwnd
+                    #rwnd=senders[client_key].rwnd_of_client
+                    #window=min(cwnd, rwnd)
+                    #send_base=rwnd=senders[client_key].send_base
+                    #next_seq=min(start_seq + i+ MSS, end_seq)
+                    while min(start_seq + i + MSS, end_seq) - senders[client_key].send_base > min(senders[client_key].cc.cwnd, senders[client_key].rwnd_of_client):
+                        senders[client_key].Condition.wait()
+                    
+                chunk=payload[i:min(i + MSS, len(payload))]
+                with connections_lock:
+                    send_tcp_data_segment(
+                        s, listen_ip, client_ip, listen_port, client_port,
+                        seq=connections[client_key].server_seq, ack_seq=connections[client_key].client_seq, payload=chunk
+                        )
+                    if client_key in connections:
+                        connections[client_key] = connections[client_key]._replace(
+                        server_seq=connections[client_key].server_seq + len(chunk),
+                        last_activity=time.time()
                     )
+                i+=MSS
+                i=min(i, len(payload))
+            else:
+                with senders[client_key].Condition:
+                    while senders[client_key].send_base<end_seq:
+                        senders[client_key].Condition.wait()
         return len(payload)
     except Exception as e:
         print(f"[Streap_raw] run_conn_send Error in run_conn_send: {e}")
