@@ -941,34 +941,60 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
         start_seq=session.server_seq
         end_seq=session.server_seq+len(payload)
         i=0
+        
+        TimeoutInterval = 1.0
+        timer_start = None
+        last_send_base = start_seq
         while senders[client_key].send_base<end_seq:
-            if start_seq+i<end_seq:
-                with senders[client_key].Condition:
-                    #cwnd=senders[client_key].cc.cwnd
-                    #rwnd=senders[client_key].rwnd_of_client
-                    #window=min(cwnd, rwnd)
-                    #send_base=rwnd=senders[client_key].send_base
-                    #next_seq=min(start_seq + i+ MSS, end_seq)
-                    while min(start_seq + i + MSS, end_seq) - senders[client_key].send_base > min(senders[client_key].cc.cwnd, senders[client_key].rwnd_of_client):
-                        senders[client_key].Condition.wait()
-                    
-                chunk=payload[i:min(i + MSS, len(payload))]
-                with connections_lock:
-                    send_tcp_data_segment(
-                        s, listen_ip, client_ip, listen_port, client_port,
-                        seq=connections[client_key].server_seq, ack_seq=connections[client_key].client_seq, payload=chunk
+            with senders[client_key].Condition:
+                send_base=senders[client_key].send_base
+                now = time.time()
+                
+                if send_base != last_send_base:
+                    last_send_base=send_base
+                    TimeoutInterval = 1.0
+                    if send_base<start_seq+i:
+                        timer_start = now
+                    else:
+                        timer_start = None
+                if timer_start is not None and now - timer_start > TimeoutInterval:
+                    off = send_base - start_seq
+                    chunk = payload[off: min(off + MSS, end_seq - start_seq)]
+                    with connections_lock:
+                        send_tcp_data_segment(
+                            s, listen_ip, client_ip, listen_port, client_port,
+                            seq=send_base,                
+                            ack_seq=connections[client_key].client_seq,
+                            payload=chunk)
+                    senders[client_key].cc.on_timeout()
+                    TimeoutInterval *= 2                    
+                    timer_start = time.time()
+                    print(f"[RTO] retransmit seq={send_base} cwnd={senders[client_key].cc.cwnd} TimeoutInterval={TimeoutInterval}")
+                    continue
+                if (min(start_seq + i + MSS, end_seq) - senders[client_key].send_base <= min(senders[client_key].cc.cwnd, senders[client_key].rwnd_of_client)) and start_seq+i<end_seq:
+                            
+                    chunk=payload[i:min(i + MSS, len(payload))]
+                    with connections_lock:
+                        send_tcp_data_segment(
+                            s, listen_ip, client_ip, listen_port, client_port,
+                            seq=connections[client_key].server_seq, ack_seq=connections[client_key].client_seq, payload=chunk)
+                        print(f"[Streap_raw] run_conn_send Sent {len(chunk)} bytes to {client_ip}:{client_port}")
+                        if client_key in connections:
+                            connections[client_key] = connections[client_key]._replace(
+                            server_seq=connections[client_key].server_seq + len(chunk),
+                            last_activity=time.time()
                         )
-                    if client_key in connections:
-                        connections[client_key] = connections[client_key]._replace(
-                        server_seq=connections[client_key].server_seq + len(chunk),
-                        last_activity=time.time()
-                    )
-                i+=MSS
-                i=min(i, len(payload))
-            else:
-                with senders[client_key].Condition:
-                    while senders[client_key].send_base<end_seq:
-                        senders[client_key].Condition.wait()
+
+                    if timer_start is None:
+                            timer_start = time.time()
+                    i+=MSS
+                    i=min(i, len(payload))
+                    continue
+                if timer_start is not None:
+                    remaining = max(0, TimeoutInterval - (now - timer_start))
+                else:
+                    remaining = TimeoutInterval
+                senders[client_key].Condition.wait(timeout=remaining)
         return len(payload)
     except Exception as e:
         print(f"[Streap_raw] run_conn_send Error in run_conn_send: {e}")
