@@ -869,8 +869,6 @@ def recv_worker(s: socket.socket, conn_info: conn_struct):
                 if client_key in connections:
                     connections[client_key] = session._replace(last_activity=time.time())
 
-            # Handle data payload (PSH + ACK) or (ACK with data) - Fast path ACK
-            # Some clients may not set PSH flag for small requests
             
             
             if (psh_flag and ack_flag) or (ack_flag and has_data and not syn_flag and not fin_flag and not rst_flag):
@@ -1005,12 +1003,12 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
                 if flags & 0x04:
                     print(f"[Streap_raw] run_conn_send Received RST from {client_ip}:{client_port}")
                     return -1
-                if flags & 0x10:
-                    if st.snd_una < ack <= st.snd_nxt:
-                        del st.send_buf[:ack - st.snd_una]
+                if flags & 0x10: # recieve ack flag 
+                    if st.snd_una < ack <= st.snd_nxt: # check 
+                        del st.send_buf[:ack - st.snd_una] # free the memory have send successfully
                         st.snd_una = ack
-                        st.peer_rwnd = window
-                        st.cc.on_new_ack()
+                        st.peer_rwnd = window # peer_rwnd mean the client window
+                        st.cc.on_new_ack() # establish new ack
                         if st.rtt_probe is not None and ack >= st.rtt_probe[0]:
                             st.update(now - st.rtt_probe[1])
                             st.rtt_probe = None

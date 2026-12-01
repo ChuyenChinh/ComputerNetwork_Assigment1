@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="vi">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>StreapRous Chat</title>
+    <link rel="stylesheet" href="/css/chat.css">
+</head>
+
+<body>
+<main class="chat">
+    <header class="chat-header">
+        <h1>StreapRous Chat</h1>
+        <span id="status" class="status status-off">đang kết nối…</span>
+    </header>
+
+    <ul id="messages" class="messages">
+        <li class="empty">Chưa có tin nhắn nào. Hãy gửi tin đầu tiên!</li>
+    </ul>
+
+    <form id="send-form" class="send-form" autocomplete="off">
+        <input id="user" class="input-name" placeholder="Tên của bạn" maxlength="20" required>
+        <input id="text" class="input-text" placeholder="Nhập tin nhắn…" maxlength="500" required>
+        <button type="submit">Gửi</button>
+    </form>
+</main>
+
+<script>
+/*
+ * Chat client.
+ * Each fetch() below opens a NEW TCP connection to the raw-socket server
+ * (the server answers once, then closes with FIN). There is no push from
+ * the server, so we ask for new messages every POLL_MS milliseconds.
+ */
+const POLL_MS = 1500;
+let lastId = 0;                       // id of the newest message we have
+
+const list = document.getElementById("messages");
+const form = document.getElementById("send-form");
+const userInput = document.getElementById("user");
+const textInput = document.getElementById("text");
+const statusBox = document.getElementById("status");
+
+// Remember the name for this tab only (sessionStorage is per tab, so two
+// tabs in the same browser can be two different users).
+try { userInput.value = sessionStorage.getItem("chat-user") || ""; } catch (e) {}
+
+/** Mark the current user's messages as "mine" (right side, blue). */
+function refreshMine() {
+    const me = userInput.value.trim();
+    list.querySelectorAll(".message").forEach((li) => {
+        li.classList.toggle("mine", li.dataset.user === me);
+    });
+}
+userInput.addEventListener("input", refreshMine);
+
+/** POST a JSON object to an API route and return the decoded JSON reply. */
+async function api(path, data) {
+    const res = await fetch(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(data),
+    });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    return res.json();
+}
+
+function setOnline(online) {
+    statusBox.textContent = online ? "đã kết nối" : "mất kết nối";
+    statusBox.className = "status " + (online ? "status-on" : "status-off");
+}
+
+/** Add one message to the list. textContent is used so HTML in a message is not executed. */
+function addMessage(m) {
+    const empty = list.querySelector(".empty");
+    if (empty) empty.remove();
+
+    const li = document.createElement("li");
+    li.className = "message";
+    li.dataset.user = m.user;
+    li.classList.toggle("mine", m.user === userInput.value.trim());
+
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    meta.textContent = m.user + " · " + m.time;
+
+    const text = document.createElement("div");
+    text.className = "text";
+    text.textContent = m.text;
+
+    li.append(meta, text);
+    list.append(li);
+    list.scrollTop = list.scrollHeight;
+    lastId = Math.max(lastId, m.id);
+}
+
+/** Ask the server for messages newer than lastId, then schedule the next poll. */
+async function poll() {
+    try {
+        const reply = await api("/chat/messages", { since: lastId });
+        reply.messages.forEach(addMessage);
+        setOnline(true);
+    } catch (e) {
+        setOnline(false);
+    } finally {
+        setTimeout(poll, POLL_MS);
+    }
+}
+
+form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const user = userInput.value.trim();
+    const text = textInput.value.trim();
+    if (!user || !text) return;
+
+    try { sessionStorage.setItem("chat-user", user); } catch (e) {}
+    textInput.value = "";
+    try {
+        const reply = await api("/chat/send", { user, text });
+        if (!reply.ok) alert(reply.error);
+        // The message will appear on the next poll, like everyone else's.
+    } catch (e) {
+        setOnline(false);
+        textInput.value = text;        // give the text back so it is not lost
+    }
+});
+
+poll();
+</script>
+</body>
+</html>

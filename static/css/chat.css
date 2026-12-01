@@ -1,0 +1,120 @@
+/* StreapRous Chat - simple, readable layout */
+
+:root {
+    --bg: #f0f0f2;
+    --card: #ffffff;
+    --text: #1f2330;
+    --muted: #6b7080;
+    --mine: #38488f;
+    --other: #eceef4;
+    --ok: #1f8a4c;
+    --bad: #b3261e;
+}
+
+* { box-sizing: border-box; }
+
+body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, system-ui, "Segoe UI", Helvetica, Arial, sans-serif;
+}
+
+.chat {
+    max-width: 720px;
+    height: 100vh;
+    margin: 0 auto;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.chat-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+
+.chat-header h1 {
+    margin: 0;
+    font-size: 1.4rem;
+}
+
+.status {
+    font-size: 0.85rem;
+    padding: 4px 10px;
+    border-radius: 999px;
+    color: #fff;
+}
+.status-on  { background: var(--ok); }
+.status-off { background: var(--bad); }
+
+.messages {
+    flex: 1;
+    list-style: none;
+    margin: 0;
+    padding: 12px;
+    overflow-y: auto;
+    background: var(--card);
+    border-radius: 10px;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.empty {
+    color: var(--muted);
+    text-align: center;
+    margin: auto;
+}
+
+.message {
+    max-width: 75%;
+    padding: 8px 12px;
+    border-radius: 12px;
+    background: var(--other);
+    align-self: flex-start;
+    overflow-wrap: anywhere;
+}
+
+.message.mine {
+    background: var(--mine);
+    color: #fff;
+    align-self: flex-end;
+}
+
+.meta {
+    font-size: 0.75rem;
+    opacity: 0.7;
+    margin-bottom: 2px;
+}
+
+.send-form {
+    display: flex;
+    gap: 8px;
+}
+
+.send-form input,
+.send-form button {
+    font: inherit;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid #d0d3dc;
+}
+
+.input-name { width: 140px; }
+.input-text { flex: 1; min-width: 0; }
+
+.send-form button {
+    background: var(--mine);
+    color: #fff;
+    border: none;
+    cursor: pointer;
+}
+
+@media (max-width: 480px) {
+    .send-form { flex-wrap: wrap; }
+    .input-name { width: 100%; }
+}

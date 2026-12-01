@@ -26,6 +26,7 @@ from .dictionary import CaseInsensitiveDict
 
 import asyncio
 import inspect
+import json
 import time
 
 # Import streaprous raw connection functions
@@ -40,6 +41,48 @@ MAX_REQUEST_BYTES = 1_000_000
 
 BAD_REQUEST = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 TOO_LARGE = b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+
+
+def run_hook(req):
+    """
+    Call the route handler (hook) of a request and wrap its result
+    in a complete HTTP response.
+
+    The handler is a function registered with ``@app.route`` and is called
+    as ``handler(headers=..., body=...)``. It may return a dict/list (sent
+    as JSON), a str or bytes. ``async def`` handlers are also supported.
+
+    :param req (Request): a prepared request whose ``hook`` is not None.
+    :rtype bytes: status line + headers + body, ready for run_conn_send().
+    """
+    try:
+        result = req.hook(headers=req.headers, body=req.body)
+        if inspect.iscoroutine(result):          # async def route
+            result = asyncio.run(result)
+        status = "200 OK"
+    except Exception as e:
+        print("[HttpAdapter] Route handler error: {}".format(e))
+        result = {"ok": False, "error": "internal server error"}
+        status = "500 Internal Server Error"
+
+    # Convert any handler result to bytes
+    if result is None:
+        result = b""
+    elif isinstance(result, (dict, list)):
+        result = json.dumps(result).encode("utf-8")
+    elif isinstance(result, str):
+        result = result.encode("utf-8")
+
+    header = (
+        "HTTP/1.1 {}\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: {}\r\n"
+        "Cache-Control: no-cache\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+    ).format(status, len(result))
+    return header.encode("utf-8") + result
+
 
 class HttpAdapter:
     """
@@ -136,10 +179,8 @@ class HttpAdapter:
         response = b""
         try:
             if req.hook:
-                #
-                # TODO: handle for App hook here
-                #
-                response = b""
+                # API route: call the app's handler (same as the raw path)
+                response = run_hook(req)
             else:
                 # Build response
                 response = resp.build_response(req)
@@ -192,18 +233,16 @@ class HttpAdapter:
                 run_conn_send(raw_socket, conn_info, BAD_REQUEST)
                 return
 
-            # 3. Build and send the response (Content-Length is set by Response).
+            # 3. Build and send the response (Content-Length is always set).
             if req.hook:
-                #
-                # TODO: handle for App hook here
-                #
-                response = b""
+                # API route (e.g. /chat/send): call the app's handler
+                response = run_hook(req)
             else:
+                # Static file (e.g. /chat.html, /css/chat.css)
                 response = resp.build_response(req)
             response = response if isinstance(response, bytes) else response.encode("utf-8")
             print(f"[HttpAdapter] HTTP Response ({len(response)} bytes): {response[:200]}")
-            # shortcut: run_conn_send does not yet wait for ACKs; once Người 1's
-            # reliable sender lands it must return only after all bytes are ACKed.
+            # run_conn_send returns only after every byte has been ACKed.
             run_conn_send(raw_socket, conn_info, response)
         finally:
             # 4. Always close with FIN, even after an error.
