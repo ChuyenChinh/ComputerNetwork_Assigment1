@@ -1,5 +1,6 @@
 <!doctype html>
 <html lang="vi">
+
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -8,124 +9,313 @@
 </head>
 
 <body>
-<main class="chat">
-    <header class="chat-header">
-        <h1>StreapRous Chat</h1>
-        <span id="status" class="status status-off">đang kết nối…</span>
-    </header>
+    <main class="chat">
+        <header class="chat-header">
+            <h1>StreapRous Chat</h1>
+            <div class="header-actions">
+                <span id="user-badge" class="user-badge"></span>
+                <span id="status" class="status status-off">đang kết nối…</span>
+                <button id="logout-btn" class="btn-logout" type="button">Đăng xuất</button>
+            </div>
+        </header>
 
-    <ul id="messages" class="messages">
-        <li class="empty">Chưa có tin nhắn nào. Hãy gửi tin đầu tiên!</li>
-    </ul>
+        <div class="chat-layout">
+            <aside class="sidebar">
+                <h2 class="sidebar-title">Phòng chat</h2>
+                <ul id="room-list" class="peer-list">
+                    <li id="group-item" class="peer-item active">
+                        <span class="peer-name"><span class="peer-dot group"></span>Phòng chung (Nhóm)</span>
+                    </li>
+                </ul>
 
-    <form id="send-form" class="send-form" autocomplete="off">
-        <input id="user" class="input-name" placeholder="Tên của bạn" maxlength="20" required>
-        <input id="text" class="input-text" placeholder="Nhập tin nhắn…" maxlength="500" required>
-        <button type="submit">Gửi</button>
-    </form>
-</main>
+                <h2 class="sidebar-title">Peer đang online (P2P)</h2>
+                <ul id="peer-list" class="peer-list">
+                    <li class="peer-empty">Chưa có peer nào khác…</li>
+                </ul>
+            </aside>
 
-<script>
-/*
- * Chat client.
- * Each fetch() below opens a NEW TCP connection to the raw-socket server
- * (the server answers once, then closes with FIN). There is no push from
- * the server, so we ask for new messages every POLL_MS milliseconds.
- */
-const POLL_MS = 1500;
-let lastId = 0;                       // id of the newest message we have
+            <section class="chat-main">
+                <div class="room-bar">
+                    <strong id="room-title">Phòng chung (Nhóm)</strong>
+                    <span id="room-mode" class="room-mode">Broadcast tới mọi người</span>
+                </div>
 
-const list = document.getElementById("messages");
-const form = document.getElementById("send-form");
-const userInput = document.getElementById("user");
-const textInput = document.getElementById("text");
-const statusBox = document.getElementById("status");
+                <ul id="messages" class="messages">
+                    <li class="empty">Chưa có tin nhắn nào. Hãy gửi tin đầu tiên!</li>
+                </ul>
 
-// Remember the name for this tab only (sessionStorage is per tab, so two
-// tabs in the same browser can be two different users).
-try { userInput.value = sessionStorage.getItem("chat-user") || ""; } catch (e) {}
+                <form id="send-form" class="send-form" autocomplete="off">
+                    <input id="text" class="input-text" placeholder="Nhập tin nhắn…" maxlength="500" required>
+                    <button type="submit">Gửi</button>
+                </form>
+            </section>
+        </div>
+    </main>
 
-/** Mark the current user's messages as "mine" (right side, blue). */
-function refreshMine() {
-    const me = userInput.value.trim();
-    list.querySelectorAll(".message").forEach((li) => {
-        li.classList.toggle("mine", li.dataset.user === me);
-    });
-}
-userInput.addEventListener("input", refreshMine);
+    <script>
+        /*
+         * Chat client (Group + 1-to-1 P2P over server HTTP polling).
+         * Each fetch() opens a NEW TCP connection to the raw-socket server.
+         */
+        let currentUser = "";
+        try { currentUser = (sessionStorage.getItem("chat-user") || "").trim(); } catch (e) { }
+        if (!currentUser) {
+            window.location.replace("/login.html");
+        }
 
-/** POST a JSON object to an API route and return the decoded JSON reply. */
-async function api(path, data) {
-    const res = await fetch(path, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(data),
-    });
-    if (!res.ok) throw new Error("HTTP " + res.status);
-    return res.json();
-}
+        const POLL_MS = 1500;
+        let activePeer = null;                // null = Group chat, string = P2P with peer
+        let onlinePeers = [];
+        let latestP2pByPeer = {};
 
-function setOnline(online) {
-    statusBox.textContent = online ? "đã kết nối" : "mất kết nối";
-    statusBox.className = "status " + (online ? "status-on" : "status-off");
-}
+        const groupCache = { lastId: 0, messages: [] };
+        const p2pCache = {};                  // peer -> { lastId, seenId, messages }
 
-/** Add one message to the list. textContent is used so HTML in a message is not executed. */
-function addMessage(m) {
-    const empty = list.querySelector(".empty");
-    if (empty) empty.remove();
+        const userBadge = document.getElementById("user-badge");
+        const statusBox = document.getElementById("status");
+        const logoutBtn = document.getElementById("logout-btn");
+        const groupItem = document.getElementById("group-item");
+        const peerListEl = document.getElementById("peer-list");
+        const roomTitle = document.getElementById("room-title");
+        const roomMode = document.getElementById("room-mode");
+        const listEl = document.getElementById("messages");
+        const form = document.getElementById("send-form");
+        const textInput = document.getElementById("text");
 
-    const li = document.createElement("li");
-    li.className = "message";
-    li.dataset.user = m.user;
-    li.classList.toggle("mine", m.user === userInput.value.trim());
+        userBadge.textContent = currentUser;
 
-    const meta = document.createElement("div");
-    meta.className = "meta";
-    meta.textContent = m.user + " · " + m.time;
+        function getPeerCache(peer) {
+            if (!p2pCache[peer]) {
+                p2pCache[peer] = { lastId: 0, seenId: 0, messages: [] };
+            }
+            return p2pCache[peer];
+        }
 
-    const text = document.createElement("div");
-    text.className = "text";
-    text.textContent = m.text;
+        async function api(path, data) {
+            const res = await fetch(path, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(data),
+            });
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            return res.json();
+        }
 
-    li.append(meta, text);
-    list.append(li);
-    list.scrollTop = list.scrollHeight;
-    lastId = Math.max(lastId, m.id);
-}
+        function setOnline(online) {
+            statusBox.textContent = online ? "đã kết nối" : "mất kết nối";
+            statusBox.className = "status " + (online ? "status-on" : "status-off");
+        }
 
-/** Ask the server for messages newer than lastId, then schedule the next poll. */
-async function poll() {
-    try {
-        const reply = await api("/chat/messages", { since: lastId });
-        reply.messages.forEach(addMessage);
-        setOnline(true);
-    } catch (e) {
-        setOnline(false);
-    } finally {
-        setTimeout(poll, POLL_MS);
-    }
-}
+        function createMessageElement(sender, time, text) {
+            const li = document.createElement("li");
+            li.className = "message";
+            li.classList.toggle("mine", sender === currentUser);
 
-form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const user = userInput.value.trim();
-    const text = textInput.value.trim();
-    if (!user || !text) return;
+            const meta = document.createElement("div");
+            meta.className = "meta";
+            meta.textContent = sender + " · " + time;
 
-    try { sessionStorage.setItem("chat-user", user); } catch (e) {}
-    textInput.value = "";
-    try {
-        const reply = await api("/chat/send", { user, text });
-        if (!reply.ok) alert(reply.error);
-        // The message will appear on the next poll, like everyone else's.
-    } catch (e) {
-        setOnline(false);
-        textInput.value = text;        // give the text back so it is not lost
-    }
-});
+            const body = document.createElement("div");
+            body.className = "text";
+            body.textContent = text;
 
-poll();
-</script>
+            li.append(meta, body);
+            return li;
+        }
+
+        function renderActiveMessages() {
+            listEl.innerHTML = "";
+            const items = activePeer === null
+                ? groupCache.messages
+                : getPeerCache(activePeer).messages;
+
+            if (!items.length) {
+                const empty = document.createElement("li");
+                empty.className = "empty";
+                empty.textContent = activePeer === null
+                    ? "Chưa có tin nhắn nào trong phòng chung."
+                    : "Chưa có tin nhắn nào với " + activePeer + ". Hãy bắt đầu cuộc trò chuyện!";
+                listEl.appendChild(empty);
+                return;
+            }
+
+            items.forEach((m) => {
+                const sender = activePeer === null ? m.user : m.from;
+                listEl.appendChild(createMessageElement(sender, m.time, m.text));
+            });
+            listEl.scrollTop = listEl.scrollHeight;
+        }
+
+        function renderSidebar() {
+            groupItem.classList.toggle("active", activePeer === null);
+            peerListEl.innerHTML = "";
+
+            const peerSet = new Set(onlinePeers.filter((p) => p !== currentUser));
+            Object.keys(latestP2pByPeer).forEach((p) => {
+                if (p !== currentUser) peerSet.add(p);
+            });
+            if (activePeer && activePeer !== currentUser) {
+                peerSet.add(activePeer);
+            }
+
+            const displayPeers = Array.from(peerSet).sort();
+            if (!displayPeers.length) {
+                const empty = document.createElement("li");
+                empty.className = "peer-empty";
+                empty.textContent = "Chưa có peer nào khác…";
+                peerListEl.appendChild(empty);
+                return;
+            }
+
+            displayPeers.forEach((peer) => {
+                const isOnline = onlinePeers.includes(peer);
+                const cache = getPeerCache(peer);
+                const latestId = latestP2pByPeer[peer] || 0;
+                const hasUnread = peer !== activePeer && latestId > cache.seenId;
+
+                const li = document.createElement("li");
+                li.className = "peer-item";
+                li.classList.toggle("active", peer === activePeer);
+
+                const nameWrap = document.createElement("span");
+                nameWrap.className = "peer-name";
+
+                const dot = document.createElement("span");
+                dot.className = "peer-dot";
+                if (!isOnline) dot.style.background = "#b0b5c3";
+
+                const label = document.createElement("span");
+                label.textContent = isOnline ? peer : peer + " (offline)";
+
+                nameWrap.append(dot, label);
+                li.appendChild(nameWrap);
+
+                if (hasUnread) {
+                    const badge = document.createElement("span");
+                    badge.className = "peer-badge";
+                    badge.title = "Có tin nhắn mới";
+                    li.appendChild(badge);
+                }
+
+                li.addEventListener("click", () => selectRoom(peer));
+                peerListEl.appendChild(li);
+            });
+        }
+
+        function selectRoom(peerOrNull) {
+            activePeer = peerOrNull;
+            if (activePeer === null) {
+                roomTitle.textContent = "Phòng chung (Nhóm)";
+                roomMode.textContent = "Broadcast tới mọi người";
+                textInput.placeholder = "Nhắn vào phòng chung…";
+            } else {
+                roomTitle.textContent = "Chat với " + activePeer;
+                roomMode.textContent = "Riêng tư giữa " + currentUser + " và " + activePeer;
+                textInput.placeholder = "Nhắn riêng cho " + activePeer + "…";
+                const cache = getPeerCache(activePeer);
+                cache.seenId = Math.max(cache.seenId, latestP2pByPeer[activePeer] || 0);
+            }
+            renderSidebar();
+            renderActiveMessages();
+            pollMessages();
+        }
+
+        groupItem.addEventListener("click", () => selectRoom(null));
+
+        async function pollMessages() {
+            if (!currentUser) return;
+            const targetPeer = activePeer;
+            if (targetPeer === null) {
+                const reply = await api("/chat/messages", {
+                    since: groupCache.lastId,
+                    user: currentUser,
+                });
+                let added = false;
+                reply.messages.forEach((m) => {
+                    if (m.id > groupCache.lastId) {
+                        groupCache.messages.push(m);
+                        groupCache.lastId = m.id;
+                        added = true;
+                    }
+                });
+                if (added && activePeer === null) renderActiveMessages();
+            } else {
+                const cache = getPeerCache(targetPeer);
+                const reply = await api("/chat/p2p/messages", {
+                    user: currentUser,
+                    peer: targetPeer,
+                    since: cache.lastId,
+                });
+                let added = false;
+                reply.messages.forEach((m) => {
+                    if (m.id > cache.lastId) {
+                        cache.messages.push(m);
+                        cache.lastId = m.id;
+                        added = true;
+                    }
+                });
+                cache.seenId = Math.max(cache.seenId, cache.lastId, latestP2pByPeer[targetPeer] || 0);
+                if (added && activePeer === targetPeer) {
+                    renderActiveMessages();
+                    renderSidebar();
+                }
+            }
+        }
+
+        async function poll() {
+            if (!currentUser) return;
+            try {
+                const peerReply = await api("/chat/peers", { user: currentUser });
+                onlinePeers = peerReply.peers || [];
+                latestP2pByPeer = peerReply.p2p_latest || {};
+                if (activePeer !== null) {
+                    const cache = getPeerCache(activePeer);
+                    if ((latestP2pByPeer[activePeer] || 0) <= cache.lastId) {
+                        cache.seenId = Math.max(cache.seenId, latestP2pByPeer[activePeer] || 0);
+                    }
+                }
+                renderSidebar();
+                await pollMessages();
+                setOnline(true);
+            } catch (e) {
+                setOnline(false);
+            } finally {
+                setTimeout(poll, POLL_MS);
+            }
+        }
+
+        form.addEventListener("submit", async (event) => {
+            event.preventDefault();
+            const text = textInput.value.trim();
+            if (!text || !currentUser) return;
+
+            textInput.value = "";
+            try {
+                let reply;
+                if (activePeer === null) {
+                    reply = await api("/chat/send", { user: currentUser, text });
+                } else {
+                    reply = await api("/chat/p2p/send", { from: currentUser, to: activePeer, text });
+                }
+                if (!reply.ok) {
+                    alert(reply.error || "Gửi tin thất bại");
+                    return;
+                }
+                await pollMessages();
+            } catch (e) {
+                setOnline(false);
+                textInput.value = text;
+            }
+        });
+
+        logoutBtn.addEventListener("click", async () => {
+            try { await api("/chat/logout", { user: currentUser }); } catch (e) { }
+            try { sessionStorage.removeItem("chat-user"); } catch (e) { }
+            window.location.href = "/login.html";
+        });
+
+        poll();
+    </script>
 </body>
+
 </html>

@@ -1,12 +1,15 @@
-/* StreapRous Chat - simple, readable layout */
+/* StreapRous Chat - login + group & P2P 1-1 layout */
 
 :root {
     --bg: #f0f0f2;
     --card: #ffffff;
     --text: #1f2330;
     --muted: #6b7080;
+    --border: #dfe2ec;
     --mine: #38488f;
+    --mine-hover: #2d3b78;
     --other: #eceef4;
+    --active: #e7ebfa;
     --ok: #1f8a4c;
     --bad: #b3261e;
 }
@@ -20,11 +23,107 @@ body {
     font-family: -apple-system, system-ui, "Segoe UI", Helvetica, Arial, sans-serif;
 }
 
+/* ---------- Login Page ---------- */
+
+.login-page {
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+}
+
+.login-card {
+    width: 100%;
+    max-width: 380px;
+    background: var(--card);
+    border-radius: 12px;
+    padding: 28px 24px;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08);
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
+.login-card h1 {
+    margin: 0;
+    font-size: 1.5rem;
+    text-align: center;
+    color: var(--mine);
+}
+
+.login-subtitle {
+    margin: 0;
+    font-size: 0.9rem;
+    color: var(--muted);
+    text-align: center;
+}
+
+.login-form {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.field label {
+    font-size: 0.85rem;
+    font-weight: 600;
+}
+
+.field input {
+    font: inherit;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid #d0d3dc;
+    outline: none;
+}
+
+.field input:focus {
+    border-color: var(--mine);
+}
+
+.btn-primary {
+    font: inherit;
+    font-weight: 600;
+    padding: 10px 14px;
+    border-radius: 8px;
+    border: none;
+    background: var(--mine);
+    color: #fff;
+    cursor: pointer;
+}
+
+.btn-primary:hover { background: var(--mine-hover); }
+.btn-primary:disabled { opacity: 0.6; cursor: not-allowed; }
+
+.login-error {
+    min-height: 1.2em;
+    font-size: 0.85rem;
+    color: var(--bad);
+    text-align: center;
+}
+
+.login-hint {
+    margin: 0;
+    font-size: 0.78rem;
+    color: var(--muted);
+    text-align: center;
+    line-height: 1.4;
+}
+
+/* ---------- Chat Page ---------- */
+
 .chat {
-    max-width: 720px;
+    max-width: 960px;
     height: 100vh;
     margin: 0 auto;
-    padding: 16px;
+    padding: 14px 16px;
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -34,15 +133,33 @@ body {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
 }
 
 .chat-header h1 {
     margin: 0;
-    font-size: 1.4rem;
+    font-size: 1.35rem;
+}
+
+.header-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.user-badge {
+    font-size: 0.85rem;
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--active);
+    color: var(--mine);
 }
 
 .status {
-    font-size: 0.85rem;
+    font-size: 0.82rem;
     padding: 4px 10px;
     border-radius: 999px;
     color: #fff;
@@ -50,8 +167,148 @@ body {
 .status-on  { background: var(--ok); }
 .status-off { background: var(--bad); }
 
+.btn-logout {
+    font: inherit;
+    font-size: 0.82rem;
+    padding: 4px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--text);
+    cursor: pointer;
+}
+.btn-logout:hover { background: var(--other); }
+
+/* 2-column layout */
+.chat-layout {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    gap: 12px;
+}
+
+.sidebar {
+    width: 230px;
+    flex-shrink: 0;
+    background: var(--card);
+    border-radius: 10px;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    overflow-y: auto;
+}
+
+.sidebar-title {
+    margin: 0;
+    font-size: 0.78rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+}
+
+.peer-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.peer-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 0.92rem;
+    border: 1px solid transparent;
+}
+
+.peer-item:hover {
+    background: var(--other);
+}
+
+.peer-item.active {
+    background: var(--active);
+    border-color: #c5cff5;
+    font-weight: 600;
+    color: var(--mine);
+}
+
+.peer-name {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.peer-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--ok);
+    flex-shrink: 0;
+}
+
+.peer-dot.group {
+    background: var(--mine);
+}
+
+.peer-badge {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--bad);
+    flex-shrink: 0;
+}
+
+.peer-empty {
+    font-size: 0.82rem;
+    color: var(--muted);
+    padding: 6px 4px;
+}
+
+/* Main chat column */
+.chat-main {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.room-bar {
+    background: var(--card);
+    border-radius: 10px;
+    padding: 10px 14px;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.room-bar strong {
+    font-size: 0.98rem;
+}
+
+.room-mode {
+    font-size: 0.78rem;
+    color: var(--muted);
+}
+
 .messages {
     flex: 1;
+    min-height: 0;
     list-style: none;
     margin: 0;
     padding: 12px;
@@ -68,6 +325,7 @@ body {
     color: var(--muted);
     text-align: center;
     margin: auto;
+    font-size: 0.92rem;
 }
 
 .message {
@@ -87,7 +345,7 @@ body {
 
 .meta {
     font-size: 0.75rem;
-    opacity: 0.7;
+    opacity: 0.72;
     margin-bottom: 2px;
 }
 
@@ -104,7 +362,6 @@ body {
     border: 1px solid #d0d3dc;
 }
 
-.input-name { width: 140px; }
 .input-text { flex: 1; min-width: 0; }
 
 .send-form button {
@@ -112,9 +369,20 @@ body {
     color: #fff;
     border: none;
     cursor: pointer;
+    padding: 10px 18px;
 }
+.send-form button:hover { background: var(--mine-hover); }
 
-@media (max-width: 480px) {
-    .send-form { flex-wrap: wrap; }
-    .input-name { width: 100%; }
+@media (max-width: 640px) {
+    .chat-layout {
+        flex-direction: column;
+    }
+    .sidebar {
+        width: 100%;
+        max-height: 150px;
+    }
+    .peer-list {
+        flex-direction: row;
+        flex-wrap: wrap;
+    }
 }
